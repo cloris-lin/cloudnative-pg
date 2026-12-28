@@ -1,0 +1,62 @@
+name: CloudNativePG regression tests for three PRs
+on:
+  push:
+    branches: ['ci/verify-12326-12327-12328']
+permissions:
+  contents: read
+jobs:
+  package:
+    name: 'PR ${{ matrix.pr }} · ${{ matrix.package }}'
+    if: github.repository == 'cloris-lin/cloudnative-pg'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 12326
+            sha: 811adaea3ef3227b0137aa6e5717e14fab8b0c77
+            package: pkg/management/postgres/logicalimport
+            count: 27
+            files: pkg/management/postgres/logicalimport/constants.go pkg/management/postgres/logicalimport/microservice.go pkg/management/postgres/logicalimport/microservice_test.go
+          - pr: 12327
+            sha: a3bc34c8490278829698a9432691263fcb655302
+            package: pkg/utils
+            count: 145
+            files: pkg/utils/lease_position.go pkg/utils/lease_position_test.go
+          - pr: 12328
+            sha: a05fc7d93c5a41d6e42d3259cf8c9ecb857a8167
+            package: pkg/utils
+            count: 147
+            files: pkg/utils/fencing.go pkg/utils/fencing_test.go
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify the tested commit and Go environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          go version
+      - name: Test full affected package with uncached results
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/package.log"
+          go test -count=1 -mod=readonly -v ./${{ matrix.package }} -ginkgo.no-color 2>&1 | tee "$log"
+          grep -F 'SUCCESS! -- ${{ matrix.count }} Passed | 0 Failed | 0 Pending | 0 Skipped' "$log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check gofmt and vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          gofmt -l ${{ matrix.files }} | tee "$RUNNER_TEMP/gofmt"
+          test ! -s "$RUNNER_TEMP/gofmt"
+          go vet -mod=readonly ./${{ matrix.package }}
+          git diff --exit-code
