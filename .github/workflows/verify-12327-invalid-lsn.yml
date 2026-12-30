@@ -1,0 +1,70 @@
+name: Verify CNPG 12327 invalid lease LSN
+on:
+  push:
+    branches: ['ci/verify-12327-invalid-lsn-4e5fad0']
+permissions:
+  contents: read
+jobs:
+  promotion:
+    if: github.repository == 'cloris-lin/cloudnative-pg'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      FOCUS: 'the lease has a negative timeline and an invalid LSN'
+      PACKAGE: './internal/management/controller'
+      BEFORE: 'a3bc34c8490278829698a9432691263fcb655302'
+      CANDIDATE: '4e5fad09949c30bf2859cc0068e581e04cf50295'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '4e5fad09949c30bf2859cc0068e581e04cf50295'
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check source and formatting
+        run: |
+          set -euo pipefail
+          go version
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD~2)" = "$BEFORE"
+          test "$(git diff --name-only HEAD~1 HEAD)" = "internal/management/controller/promotion_gate_test.go"
+          git diff --check HEAD~1 HEAD
+          test -z "$(gofmt -l "$PACKAGE/promotion_gate_test.go")"
+      - name: Reproduce the unexpected promotion on the original PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/original"
+          git worktree add --detach "$old" "$BEFORE"
+          cp "$PACKAGE/promotion_gate_test.go" "$old/$PACKAGE/promotion_gate_test.go"
+          cd "$old"
+          log="$RUNNER_TEMP/before.log"
+          if go test -mod=readonly -count=1 -v "$PACKAGE" -ginkgo.no-color -ginkgo.focus="$FOCUS" 2>&1 | tee "$log"; then
+            echo 'The original PR unexpectedly passed the new regression test'
+            exit 1
+          fi
+          grep -F "$FOCUS" "$log"
+          grep -F '0 Passed | 1 Failed' "$log"
+          grep -F 'proceed' "$log"
+          grep -F 'blocked' "$log"
+      - name: Verify the new regression on the candidate
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          go test -mod=readonly -count=1 -v "$PACKAGE" -ginkgo.no-color -ginkgo.v -ginkgo.focus="$FOCUS" 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep -F "$FOCUS" "$RUNNER_TEMP/after.log"
+          grep -F '1 Passed | 0 Failed' "$RUNNER_TEMP/after.log"
+      - name: Run full controller package
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          go test -mod=readonly -count=1 -v "$PACKAGE" -ginkgo.no-color 2>&1 | tee "$RUNNER_TEMP/whole.log"
+          grep -F 'SUCCESS! --' "$RUNNER_TEMP/whole.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code
