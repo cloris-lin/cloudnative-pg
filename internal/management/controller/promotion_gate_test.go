@@ -172,6 +172,8 @@ var _ = Describe("decidePromotion", func() {
 			"0/8000000", -1, "0/7000000", 2, promotionBlocked, promotionLogError),
 		Entry("the lease has a negative timeline even though the LSNs match",
 			"0/8000000", -1, "0/8000000", 2, promotionBlocked, promotionLogError),
+		Entry("the lease has a negative timeline and an invalid LSN",
+			"garbage", -1, "0/70000A0", 2, promotionBlocked, promotionLogError),
 		Entry("the lease timeline is unknown and the replica has a lower LSN",
 			"0/8000000", 0, "0/7000000", 2, promotionProceed, promotionLogWarning),
 		Entry("the replica is 16 MiB behind on the same timeline",
