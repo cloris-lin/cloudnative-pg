@@ -1,0 +1,95 @@
+name: Verify CNPG 12324 shared plugin capacity
+on:
+  push:
+    branches: ['ci/verify-12324-plugin-pool-7ad340e']
+permissions:
+  contents: read
+jobs:
+  shared-pool:
+    if: github.repository == 'cloris-lin/cloudnative-pg'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      BASE: '7ad340ef5bacc8deb85fa9e7c23b3ac03782065f'
+      MGR: './internal/cmd/manager/controller'
+      REPO: './internal/cnpi/plugin/repository'
+      GOFLAGS: '-buildvcs=false -mod=readonly'
+      CGO_ENABLED: '1'
+      GOWORK: 'off'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check source and prepare the unchanged sizing rule
+        run: |
+          set -euo pipefail
+          go version
+          git diff --check "$BASE" HEAD
+          test -z "$(gofmt -l "$MGR/controller.go" "$MGR/plugin_pool_test.go" internal/controller/backup_controller.go)"
+          before="$RUNNER_TEMP/before"
+          mkdir "$before"
+          git archive "$BASE" | tar -x -C "$before"
+          # Extract the exact old constructor into the same helper used by the test.
+          python3 - "$before/$MGR/controller.go" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          original = 'pluginRepository := repository.NewWithMaxConcurrentReconciles(maxConcurrentReconciles)'
+          assert s.count(original) == 1
+          s = s.replace(original, 'pluginRepository := newPluginRepository(maxConcurrentReconciles)')
+          s += '\nfunc newPluginRepository(clusterWorkers int) repository.Interface {\n'
+          s += '\treturn repository.NewWithMaxConcurrentReconciles(clusterWorkers)\n}\n'
+          p.write_text(s)
+          PY
+          cp "$MGR/plugin_pool_test.go" "$before/$MGR/"
+          cmp "$MGR/plugin_pool_test.go" "$before/$MGR/plugin_pool_test.go"
+          sha256sum "$MGR/plugin_pool_test.go" "$before/$MGR/plugin_pool_test.go"
+          echo "Original PR: $BASE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run original repository contention and sizing tests with the race detector
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/before"
+          go test -race -count=1 -timeout=2m -v "$REPO" -ginkgo.no-color 2>&1 | tee "$RUNNER_TEMP/repository.log"
+          grep -Fq -- '--- PASS: TestPluginPoolContention12311 ' "$RUNNER_TEMP/repository.log"
+          grep -F '10 Passed | 0 Failed' "$RUNNER_TEMP/repository.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Require the tenth Cluster to time out while Backup is holding a slot on the original PR
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/before"
+          log="$RUNNER_TEMP/before.log"
+          if go test -race -count=1 -timeout=2m -v -run '^TestClusterAndBackupPool$' "$MGR" 2>&1 | tee "$log"; then
+            echo "The original PR did not reproduce the failure."
+            exit 1
+          fi
+          grep -Fq 'control: 10 Cluster clients held' "$log"
+          grep -F 'tenth Cluster with Backup held: while getting plugin connection: context deadline exceeded' "$log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fq 'released Backup slot was reused' "$log"
+          grep -Fq -- '--- FAIL: TestClusterAndBackupPool ' "$log"
+          if grep -Eq 'DATA RACE|^panic:|^fatal error:' "$log"; then exit 1; fi
+      - name: Repeat the identical test on the candidate and verify the new ceiling
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/after.log"
+          cmp "$MGR/plugin_pool_test.go" "$RUNNER_TEMP/before/$MGR/plugin_pool_test.go"
+          go test -race -count=3 -timeout=2m -v -run '^TestClusterAndBackupPool$' "$MGR" 2>&1 | tee "$log"
+          test "$(grep -Fc -- '--- PASS: TestClusterAndBackupPool ' "$log")" -eq 3
+          test "$(grep -Fc '12th client reached its context deadline' "$log")" -eq 3
+          test "$(grep -Fc 'released Backup slot was reused' "$log")" -eq 3
+          grep -F 'tenth Cluster: elapsed=' "$log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retest the candidate repository and run go vet
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout=2m -v "$REPO" -ginkgo.no-color 2>&1 | tee "$RUNNER_TEMP/candidate-repo.log"
+          grep -Fq -- '--- PASS: TestPluginPoolContention12311 ' "$RUNNER_TEMP/candidate-repo.log"
+          grep -F '10 Passed | 0 Failed' "$RUNNER_TEMP/candidate-repo.log" >> "$GITHUB_STEP_SUMMARY"
+          go vet -race "$REPO" "$MGR"
+          git diff --exit-code
